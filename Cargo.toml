@@ -27,6 +27,7 @@ bytemuck = { default-features = false, optional = true, version = "1.17.1" }
 bytemuck_derive = { default-features = false, optional = true, version = "1.7.1" }
 bytes = { default-features = false, optional = true, version = "1.0" }
 diesel = { default-features = false, optional = true, version = "2.2.3" }
+fearless_simd = { default-features = false, optional = true, version = "1.0" }
 ndarray = { default-features = false, optional = true, version = "0.15.6" }
 num-traits = { default-features = false, features = ["i128"], version = "0.2" }
 postgres-types = { default-features = false, optional = true, version = "0.2" }
@@ -99,7 +100,8 @@ serde-str = ["serde-with-str"]
 serde-with-arbitrary-precision = ["serde", "serde_json/arbitrary_precision", "serde_json/std", "zmij"]
 serde-with-float = ["serde"]
 serde-with-str = ["serde"]
-std = ["arrayvec/std", "wasm-bindgen?/std", "borsh?/std", "bytes?/std", "rand?/std", "rand-0_9?/std", "serde?/std", "serde_json?/std"]
+simd = ["dep:fearless_simd", "fearless_simd/libm"] # Lane-wise DecimalX4/DecimalX8 types and slice kernels (requires Rust 1.89)
+std = ["arrayvec/std", "wasm-bindgen?/std", "borsh?/std", "bytes?/std", "fearless_simd?/std", "rand?/std", "rand-0_9?/std", "serde?/std", "serde_json?/std"]
 tokio-pg = ["db-tokio-postgres"] # Backwards compatability
 wasm = ["dep:wasm-bindgen"]
 

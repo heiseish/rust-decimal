@@ -412,6 +412,15 @@ This will ensure that serialization still occurs as a string.
 
 Please see the `examples` directory for more information regarding `serde_json` scenarios.
 
+### `simd`
+
+Enables the `rust_decimal::simd` module (requires Rust 1.89+). It provides `DecimalX4` and `DecimalX8`, lane-wise
+decimal vectors built on [`fearless_simd`](https://crates.io/crates/fearless_simd) in the spirit of `f64x4`/`f64x8`,
+together with slice functions (`simd::add`, `simd::sub`, `simd::mul`, `simd::sum`, `simd::to_f64`) that select the best
+SIMD level at runtime. Every lane produces exactly the same result as the scalar `Decimal` operation: the vector code
+handles the common cases and the remaining lanes fall back to the scalar implementation. `simd::sum` accumulates
+exactly and is numerically equal to the sequential sum whenever that sum does not overflow.
+
 ### `std`
 
 Enable `std` library support. This is enabled by default, however in the future will be opt in. For now, to

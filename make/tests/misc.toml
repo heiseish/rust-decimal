@@ -4,7 +4,8 @@ dependencies = [
     "test-rust-fuzz",
     "test-rocket-traits",
     "test-borsh",
-    "test-rand"
+    "test-rand",
+    "test-simd"
 ]
 
 [tasks.test-proptest]
@@ -22,6 +23,10 @@ args = ["test", "--workspace", "--features=rocket-traits", "rocket_tests"]
 [tasks.test-borsh]
 command = "cargo"
 args = ["test", "--workspace", "--features=borsh", "borsh_tests", "--", "--skip", "generated"]
+
+[tasks.test-simd]
+command = "cargo"
+args = ["test", "--workspace", "--release", "--features=simd", "--test", "simd_tests"]
 
 [tasks.test-ndarray]
 command = "cargo"
