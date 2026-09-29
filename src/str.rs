@@ -1,7 +1,7 @@
 use crate::{
     constants::{BYTES_TO_OVERFLOW_U64, MAX_SCALE, MAX_STR_BUFFER_SIZE, OVERFLOW_U96, WILL_OVERFLOW_U64},
     error::{tail_error, Error},
-    ops::array::{add_by_internal_flattened, add_one_internal, div_by_u32, is_all_zero, mul_by_u32},
+    ops::array::{add_by_internal_flattened, add_one_internal, div_by_u32, mul_by_u32},
     Decimal,
 };
 
@@ -9,6 +9,73 @@ use arrayvec::{ArrayString, ArrayVec};
 
 use alloc::{string::String, vec::Vec};
 use core::fmt;
+
+// "00" "01" .. "99": lets digit generation emit two digits per division.
+const DIGIT_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Writes the decimal digits of the 96-bit mantissa right-aligned into `buf` and returns the index
+/// of the first digit. A zero mantissa produces no digits.
+///
+/// The mantissa is split into base 10^9 chunks (at most three 96-bit divisions) and each chunk is
+/// emitted two digits at a time, rather than dividing the full 96-bit value by 10 once per digit.
+#[inline]
+fn write_mantissa_digits(mantissa: [u32; 3], buf: &mut [u8; MAX_STR_BUFFER_SIZE]) -> usize {
+    let mut pos = buf.len();
+    let mut working = mantissa;
+    // While the value needs more than 64 bits, peel off full 9 digit chunks.
+    while working[2] != 0 {
+        let chunk = div_by_u32(&mut working, 1_000_000_000);
+        pos = write_u32_padded9(chunk, buf, pos);
+    }
+    let mut low = (working[1] as u64) << 32 | working[0] as u64;
+    while low >= 1_000_000_000 {
+        let chunk = (low % 1_000_000_000) as u32;
+        low /= 1_000_000_000;
+        pos = write_u32_padded9(chunk, buf, pos);
+    }
+    let mut n = low as u32;
+    while n >= 100 {
+        let pair = (n % 100) as usize * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos..pos + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
+    }
+    if n >= 10 {
+        pos -= 2;
+        buf[pos..pos + 2].copy_from_slice(&DIGIT_PAIRS[n as usize * 2..n as usize * 2 + 2]);
+    } else if n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + n as u8;
+    }
+    pos
+}
+
+/// Writes exactly nine digits (zero padded) of `n < 10^9` ending at `end`, returning the new start.
+#[inline(always)]
+fn write_u32_padded9(mut n: u32, buf: &mut [u8; MAX_STR_BUFFER_SIZE], end: usize) -> usize {
+    let mut pos = end;
+    for _ in 0..4 {
+        let pair = (n % 100) as usize * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos..pos + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
+    }
+    pos -= 1;
+    buf[pos] = b'0' + n as u8;
+    pos
+}
+
+#[inline(always)]
+fn push_ascii(rep: &mut ArrayString<MAX_STR_BUFFER_SIZE>, bytes: &[u8]) {
+    for &b in bytes {
+        rep.push(char::from(b));
+    }
+}
 
 // impl that doesn't allocate for serialization purposes.
 pub(crate) fn to_str_internal(
@@ -19,16 +86,12 @@ pub(crate) fn to_str_internal(
     // Get the scale - where we need to put the decimal point
     let scale = value.scale() as usize;
 
-    // Convert to a string and manipulate that (neg at front, inject decimal)
-    let mut chars = ArrayVec::<_, MAX_STR_BUFFER_SIZE>::new();
-    let mut working = value.mantissa_array3();
-    while !is_all_zero(&working) {
-        let remainder = div_by_u32(&mut working, 10u32);
-        chars.push(char::from(b'0' + remainder as u8));
-    }
-    while scale > chars.len() {
-        chars.push('0');
-    }
+    let mut digits = [b'0'; MAX_STR_BUFFER_SIZE];
+    let start = write_mantissa_digits(value.mantissa_array3(), &mut digits);
+    // Pad with leading zeros so there is at least one digit per fractional place. The buffer was
+    // initialised with '0' so this is just moving the start index.
+    let len = (digits.len() - start).max(scale);
+    let digits = &digits[digits.len() - len..];
 
     let (prec, additional) = match precision {
         Some(prec) => {
@@ -42,29 +105,42 @@ pub(crate) fn to_str_internal(
         None => (scale, None),
     };
 
-    let len = chars.len();
     let whole_len = len - scale;
     let mut rep = ArrayString::new();
     // Append the negative sign if necessary while also keeping track of the length of an "empty" string representation
-    let empty_len = if append_sign && value.is_sign_negative() {
+    if append_sign && value.is_sign_negative() {
         rep.push('-');
-        1
-    } else {
-        0
-    };
-    for i in 0..whole_len + prec {
-        if i == len - scale {
-            if i == 0 {
+    }
+    let empty_len = rep.len();
+    if len <= 8 && prec <= 8 {
+        // Short output: pushing bytes individually is cheaper than validating and copying slices.
+        push_ascii(&mut rep, &digits[..whole_len]);
+        if prec > 0 {
+            if whole_len == 0 {
                 rep.push('0');
             }
             rep.push('.');
+            let frac = &digits[whole_len..];
+            let copied = prec.min(frac.len());
+            push_ascii(&mut rep, &frac[..copied]);
+            for _ in copied..prec {
+                rep.push('0');
+            }
         }
-
-        if i >= len {
-            rep.push('0');
-        } else {
-            let c = chars[len - i - 1];
-            rep.push(c);
+    } else {
+        // Only ASCII digits were written to the buffer.
+        let digits = core::str::from_utf8(digits).expect("ASCII digits");
+        rep.push_str(&digits[..whole_len]);
+        if prec > 0 {
+            if whole_len == 0 {
+                rep.push('0');
+            }
+            rep.push('.');
+            // Truncate (or zero pad) the fractional digits to the requested precision.
+            let frac = &digits[whole_len..];
+            let copied = prec.min(frac.len());
+            rep.push_str(&frac[..copied]);
+            rep.push_str(&"0000000000000000000000000000"[..prec - copied]);
         }
     }
 
@@ -92,12 +168,10 @@ pub(crate) fn fmt_scientific_notation(
     let mut exponent = -(value.scale() as isize);
 
     // Convert the integral to a string
-    let mut chars = Vec::new();
-    let mut working = value.mantissa_array3();
-    while !is_all_zero(&working) {
-        let remainder = div_by_u32(&mut working, 10u32);
-        chars.push(char::from(b'0' + remainder as u8));
-    }
+    // Digits are collected least significant first.
+    let mut digits = [0u8; MAX_STR_BUFFER_SIZE];
+    let start = write_mantissa_digits(value.mantissa_array3(), &mut digits);
+    let mut chars: Vec<char> = digits[start..].iter().rev().map(|&b| char::from(b)).collect();
 
     // First of all, apply scientific notation rules. That is:
     //  1. If non-zero digit comes first, move decimal point left so that e is a positive integer
@@ -276,8 +350,26 @@ fn handle_digit_64<const POINT: bool, const NEG: bool, const BIG: bool, const RO
     digit: u8,
 ) -> Result<Decimal, Error> {
     // we have already validated that we cannot overflow
-    let data64 = data64 * 10 + digit as u64;
-    let scale = if POINT { scale + 1 } else { 0 };
+    let mut data64 = data64 * 10 + digit as u64;
+    let mut scale = if POINT { scale + 1 } else { 0 };
+    let mut bytes = bytes;
+
+    // Long inputs: consume runs of eight digits at once while doing so cannot cross either the
+    // 64-bit overflow threshold or the rounding position; both checks below then see the same
+    // state as they would have after consuming the digits one at a time. Short inputs (!BIG) have
+    // too few digits for this to pay off, so their instantiation keeps the byte-at-a-time loop.
+    while BIG && bytes.len() >= 8 {
+        let (chunk, rest) = bytes.split_at(8);
+        let Some(eight) = parse_8_digits(chunk) else { break };
+        if data64 >= (WILL_OVERFLOW_U64 - 99_999_999) / 100_000_000 || (POINT && scale + 8 >= 28) {
+            break;
+        }
+        data64 = data64 * 100_000_000 + eight;
+        if POINT {
+            scale += 8;
+        }
+        bytes = rest;
+    }
 
     if let Some((next, bytes)) = bytes.split_first() {
         let next = *next;
@@ -297,6 +389,26 @@ fn handle_digit_64<const POINT: bool, const NEG: bool, const BIG: bool, const RO
 
         handle_data::<NEG, true>(data, scale)
     }
+}
+
+/// Parses eight ASCII digits at once (SWAR), returning `None` if any byte is not a digit.
+#[inline(always)]
+fn parse_8_digits(chunk: &[u8]) -> Option<u64> {
+    let v = u64::from_le_bytes(chunk.try_into().ok()?);
+    // Every byte must be in 0x30..=0x39: the high nibble is 3 and adding 6 does not carry out of
+    // the low nibble.
+    if (v & 0xF0F0_F0F0_F0F0_F0F0) | ((v.wrapping_add(0x0606_0606_0606_0606) & 0xF0F0_F0F0_F0F0_F0F0) >> 4)
+        != 0x3333_3333_3333_3333
+    {
+        return None;
+    }
+    let v = v - 0x3030_3030_3030_3030;
+    // Combine adjacent digits into 2, then 4, then 8 digit values. Little endian puts the most
+    // significant digit in the lowest byte.
+    let v = (v.wrapping_mul(10) + (v >> 8)) & 0x00FF_00FF_00FF_00FF;
+    let v = (v.wrapping_mul(100) + (v >> 16)) & 0x0000_FFFF_0000_FFFF;
+    let v = (v.wrapping_mul(10_000) + (v >> 32)) & 0xFFFF_FFFF;
+    Some(v)
 }
 
 #[inline(never)]

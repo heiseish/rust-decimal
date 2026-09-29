@@ -113,6 +113,11 @@ harness = false
 name = "perf_ops"
 path = "benches/perf_ops.rs"
 
+[[bench]]
+harness = false
+name = "simd"
+path = "benches/simd.rs"
+
 [[example]]
 name = "rkyv-remote"
 required-features = ["macros"]
