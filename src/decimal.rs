@@ -1,7 +1,9 @@
 use crate::constants::{
     BIG_POWERS_10, MAX_I128_REPR, MAX_SCALE_U32, POWERS_10, SCALE_MASK, SCALE_SHIFT, SIGN_MASK, SIGN_SHIFT, U32_MASK,
-    U8_MASK, UNSIGN_MASK,
+    U8_MASK,
 };
+#[cfg(any(feature = "bytemuck", feature = "borsh"))]
+use crate::constants::UNSIGN_MASK;
 use crate::ops;
 use crate::Error;
 use core::{
@@ -24,9 +26,154 @@ use num_traits::{FromPrimitive, Num, One, Signed, ToPrimitive, Zero};
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
 use wasm_bindgen::prelude::wasm_bindgen;
 
+#[cfg(not(any(feature = "bytemuck", feature = "borsh")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Sign {
+    Positive = 0x00,
+    Negative = 0x80,
+}
+
+#[cfg(not(any(feature = "bytemuck", feature = "borsh")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C, align(4))]
+struct DecimalFlags {
+    _unused: u16,
+    scale: u8,
+    sign: Sign,
+}
+
+#[cfg(not(any(feature = "bytemuck", feature = "borsh")))]
+impl DecimalFlags {
+    const ZERO: Self = Self {
+        _unused: 0,
+        scale: 0,
+        sign: Sign::Positive,
+    };
+    const NEG_ZERO: Self = Self {
+        _unused: 0,
+        scale: 0,
+        sign: Sign::Negative,
+    };
+
+    #[inline(always)]
+    const fn from_u32(raw: u32) -> Self {
+        Self {
+            _unused: 0,
+            scale: ((raw >> SCALE_SHIFT) & U8_MASK) as u8,
+            sign: if raw & SIGN_MASK != 0 {
+                Sign::Negative
+            } else {
+                Sign::Positive
+            },
+        }
+    }
+
+    #[inline(always)]
+    const fn from_parts(neg: bool, scale: u32) -> Self {
+        Self {
+            _unused: 0,
+            scale: scale as u8,
+            sign: if neg { Sign::Negative } else { Sign::Positive },
+        }
+    }
+
+    #[inline(always)]
+    const fn to_u32(self) -> u32 {
+        ((self.sign as u32) << 24) | ((self.scale as u32) << SCALE_SHIFT)
+    }
+
+    #[inline(always)]
+    const fn scale(self) -> u32 {
+        self.scale as u32
+    }
+
+    #[inline(always)]
+    const fn is_sign_negative(self) -> bool {
+        matches!(self.sign, Sign::Negative)
+    }
+
+    #[inline(always)]
+    const fn is_sign_positive(self) -> bool {
+        matches!(self.sign, Sign::Positive)
+    }
+
+    #[inline(always)]
+    const fn with_sign(mut self, neg: bool) -> Self {
+        self.sign = if neg { Sign::Negative } else { Sign::Positive };
+        self
+    }
+
+    #[inline(always)]
+    const fn with_scale(mut self, scale: u32) -> Self {
+        self.scale = scale as u8;
+        self
+    }
+}
+
+#[cfg(any(feature = "bytemuck", feature = "borsh"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "borsh",
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize, borsh::BorshSchema)
+)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck_derive::Pod, bytemuck_derive::Zeroable))]
+#[repr(transparent)]
+struct DecimalFlags(u32);
+
+#[cfg(any(feature = "bytemuck", feature = "borsh"))]
+impl DecimalFlags {
+    const ZERO: Self = Self(0);
+    const NEG_ZERO: Self = Self(SIGN_MASK);
+
+    #[inline(always)]
+    const fn from_u32(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[inline(always)]
+    const fn from_parts(neg: bool, scale: u32) -> Self {
+        Self(flags(neg, scale))
+    }
+
+    #[inline(always)]
+    const fn to_u32(self) -> u32 {
+        self.0
+    }
+
+    #[inline(always)]
+    const fn scale(self) -> u32 {
+        (self.0 & SCALE_MASK) >> SCALE_SHIFT
+    }
+
+    #[inline(always)]
+    const fn is_sign_negative(self) -> bool {
+        self.0 & SIGN_MASK > 0
+    }
+
+    #[inline(always)]
+    const fn is_sign_positive(self) -> bool {
+        self.0 & SIGN_MASK == 0
+    }
+
+    #[inline(always)]
+    const fn with_sign(self, neg: bool) -> Self {
+        if neg {
+            Self(self.0 | SIGN_MASK)
+        } else {
+            Self(self.0 & UNSIGN_MASK)
+        }
+    }
+
+    #[inline(always)]
+    const fn with_scale(self, scale: u32) -> Self {
+        Self((scale << SCALE_SHIFT) | (self.0 & SIGN_MASK))
+    }
+}
+
 /// The smallest value that can be represented by this decimal type.
 const MIN: Decimal = Decimal {
-    flags: 2_147_483_648,
+    flags: DecimalFlags::NEG_ZERO,
     lo: 4_294_967_295,
     mid: 4_294_967_295,
     hi: 4_294_967_295,
@@ -34,50 +181,50 @@ const MIN: Decimal = Decimal {
 
 /// The largest value that can be represented by this decimal type.
 const MAX: Decimal = Decimal {
-    flags: 0,
+    flags: DecimalFlags::ZERO,
     lo: 4_294_967_295,
     mid: 4_294_967_295,
     hi: 4_294_967_295,
 };
 
 const ZERO: Decimal = Decimal {
-    flags: 0,
+    flags: DecimalFlags::ZERO,
     lo: 0,
     mid: 0,
     hi: 0,
 };
 const ONE: Decimal = Decimal {
-    flags: 0,
+    flags: DecimalFlags::ZERO,
     lo: 1,
     mid: 0,
     hi: 0,
 };
 const TWO: Decimal = Decimal {
-    flags: 0,
+    flags: DecimalFlags::ZERO,
     lo: 2,
     mid: 0,
     hi: 0,
 };
 const TEN: Decimal = Decimal {
-    flags: 0,
+    flags: DecimalFlags::ZERO,
     lo: 10,
     mid: 0,
     hi: 0,
 };
 const ONE_HUNDRED: Decimal = Decimal {
-    flags: 0,
+    flags: DecimalFlags::ZERO,
     lo: 100,
     mid: 0,
     hi: 0,
 };
 const ONE_THOUSAND: Decimal = Decimal {
-    flags: 0,
+    flags: DecimalFlags::ZERO,
     lo: 1000,
     mid: 0,
     hi: 0,
 };
 const NEGATIVE_ONE: Decimal = Decimal {
-    flags: 2147483648,
+    flags: DecimalFlags::NEG_ZERO,
     lo: 1,
     mid: 0,
     hi: 0,
@@ -128,7 +275,7 @@ pub struct Decimal {
     // Bits 16-23: Contains "e", a value between 0-28 that indicates the scale
     // Bits 24-30: unused
     // Bit 31: the sign of the Decimal value, 0 meaning positive and 1 meaning negative.
-    flags: u32,
+    flags: DecimalFlags,
     // The lo, mid, hi, and flags fields contain the representation of the
     // Decimal value as a 96-bit integer.
     hi: u32,
@@ -304,7 +451,7 @@ impl Decimal {
     /// ```
     #[cfg(feature = "maths")]
     pub const PI: Decimal = Decimal {
-        flags: 1835008,
+        flags: DecimalFlags::from_u32(1835008),
         lo: 1102470953,
         mid: 185874565,
         hi: 1703060790,
@@ -321,7 +468,7 @@ impl Decimal {
     /// ```
     #[cfg(feature = "maths")]
     pub const HALF_PI: Decimal = Decimal {
-        flags: 1835008,
+        flags: DecimalFlags::from_u32(1835008),
         lo: 2698719124,
         mid: 92937282,
         hi: 851530395,
@@ -338,7 +485,7 @@ impl Decimal {
     /// ```
     #[cfg(feature = "maths")]
     pub const QUARTER_PI: Decimal = Decimal {
-        flags: 1835008,
+        flags: DecimalFlags::from_u32(1835008),
         lo: 1349359562,
         mid: 2193952289,
         hi: 425765197,
@@ -355,7 +502,7 @@ impl Decimal {
     /// ```
     #[cfg(feature = "maths")]
     pub const TWO_PI: Decimal = Decimal {
-        flags: 1835008,
+        flags: DecimalFlags::from_u32(1835008),
         lo: 2204941906,
         mid: 371749130,
         hi: 3406121580,
@@ -372,7 +519,7 @@ impl Decimal {
     /// ```
     #[cfg(feature = "maths")]
     pub const E: Decimal = Decimal {
-        flags: 1835008,
+        flags: DecimalFlags::from_u32(1835008),
         lo: 2239425882,
         mid: 3958169141,
         hi: 1473583531,
@@ -389,7 +536,7 @@ impl Decimal {
     /// ```
     #[cfg(feature = "maths")]
     pub const E_INVERSE: Decimal = Decimal {
-        flags: 1835008,
+        flags: DecimalFlags::from_u32(1835008),
         lo: 2384059206,
         mid: 2857938002,
         hi: 199427844,
@@ -436,18 +583,17 @@ impl Decimal {
         if scale > Self::MAX_SCALE {
             return Err(Error::ScaleExceedsMaximumPrecision(scale));
         }
-        let flags: u32 = scale << SCALE_SHIFT;
         if num < 0 {
             let pos_num = num.wrapping_neg() as u64;
             return Ok(Decimal {
-                flags: flags | SIGN_MASK,
+                flags: DecimalFlags::from_parts(true, scale),
                 hi: 0,
                 lo: (pos_num & U32_MASK) as u32,
                 mid: ((pos_num >> 32) & U32_MASK) as u32,
             });
         }
         Ok(Decimal {
-            flags,
+            flags: DecimalFlags::from_parts(false, scale),
             hi: 0,
             lo: (num as u64 & U32_MASK) as u32,
             mid: ((num as u64 >> 32) & U32_MASK) as u32,
@@ -507,7 +653,7 @@ impl Decimal {
 
     #[inline]
     pub(crate) const fn from_i128_with_scale_unchecked(num: i128, scale: u32) -> Decimal {
-        let flags = flags(num < 0, scale);
+        let flags = DecimalFlags::from_parts(num < 0, scale);
         let num = num.unsigned_abs();
         Decimal {
             flags,
@@ -543,7 +689,7 @@ impl Decimal {
             lo,
             mid,
             hi,
-            flags: flags(
+            flags: DecimalFlags::from_parts(
                 if lo == 0 && mid == 0 && hi == 0 {
                     false
                 } else {
@@ -559,7 +705,12 @@ impl Decimal {
     /// Caller must guarantee that if lo|mid|hi == 0, the sign bit in flags is cleared.
     #[inline(always)]
     pub(crate) const fn from_parts_raw_unchecked(lo: u32, mid: u32, hi: u32, flags: u32) -> Decimal {
-        Decimal { flags, hi, lo, mid }
+        Decimal {
+            flags: DecimalFlags::from_u32(flags),
+            hi,
+            lo,
+            mid,
+        }
     }
 
     pub(crate) const fn from_parts_raw(lo: u32, mid: u32, hi: u32, flags: u32) -> Decimal {
@@ -568,10 +719,15 @@ impl Decimal {
                 lo,
                 mid,
                 hi,
-                flags: flags & SCALE_MASK,
+                flags: DecimalFlags::from_u32(flags & SCALE_MASK),
             }
         } else {
-            Decimal { flags, hi, lo, mid }
+            Decimal {
+                flags: DecimalFlags::from_u32(flags),
+                hi,
+                lo,
+                mid,
+            }
         }
     }
 
@@ -638,7 +794,7 @@ impl Decimal {
                     }
 
                     let pow = Decimal {
-                        flags: 0,
+                        flags: DecimalFlags::ZERO,
                         lo: pow as u32,
                         mid: (pow >> 32) as u32,
                         hi: 0,
@@ -734,7 +890,7 @@ impl Decimal {
                     }
 
                     let pow = Decimal {
-                        flags: 0,
+                        flags: DecimalFlags::ZERO,
                         lo: pow as u32,
                         mid: (pow >> 32) as u32,
                         hi: 0,
@@ -834,7 +990,7 @@ impl Decimal {
     #[inline]
     #[must_use]
     pub const fn scale(&self) -> u32 {
-        (self.flags & SCALE_MASK) >> SCALE_SHIFT
+        self.flags.scale()
     }
 
     /// Returns the mantissa of the decimal number.
@@ -951,11 +1107,7 @@ impl Decimal {
     /// ```
     #[inline(always)]
     pub fn set_sign_positive(&mut self, positive: bool) {
-        if positive {
-            self.flags &= UNSIGN_MASK;
-        } else {
-            self.flags |= SIGN_MASK;
-        }
+        self.flags = self.flags.with_sign(!positive);
     }
 
     /// An optimized method for changing the sign of a decimal number.
@@ -1000,7 +1152,7 @@ impl Decimal {
         if scale > Self::MAX_SCALE {
             return Err(Error::ScaleExceedsMaximumPrecision(scale));
         }
-        self.flags = (scale << SCALE_SHIFT) | (self.flags & SIGN_MASK);
+        self.flags = self.flags.with_scale(scale);
         Ok(())
     }
 
@@ -1054,7 +1206,7 @@ impl Decimal {
         self.lo = array[0];
         self.mid = array[1];
         self.hi = array[2];
-        self.flags = flags(self.is_sign_negative(), value_scale);
+        self.flags = DecimalFlags::from_parts(self.is_sign_negative(), value_scale);
     }
 
     /// Returns a serialized version of the decimal number.
@@ -1066,11 +1218,12 @@ impl Decimal {
     /// * Bytes 13-16: high portion of `m`
     #[must_use]
     pub const fn serialize(&self) -> [u8; 16] {
+        let flags = self.flags.to_u32();
         [
-            (self.flags & U8_MASK) as u8,
-            ((self.flags >> 8) & U8_MASK) as u8,
-            ((self.flags >> 16) & U8_MASK) as u8,
-            ((self.flags >> 24) & U8_MASK) as u8,
+            (flags & U8_MASK) as u8,
+            ((flags >> 8) & U8_MASK) as u8,
+            ((flags >> 16) & U8_MASK) as u8,
+            ((flags >> 24) & U8_MASK) as u8,
             (self.lo & U8_MASK) as u8,
             ((self.lo >> 8) & U8_MASK) as u8,
             ((self.lo >> 16) & U8_MASK) as u8,
@@ -1101,11 +1254,13 @@ impl Decimal {
         //   Bits 24-30: unused
         //   Bit 31: the sign of the Decimal value, 0 meaning positive and 1 meaning negative.
         let mut raw = Decimal {
-            flags: ((bytes[0] as u32)
-                | ((bytes[1] as u32) << 8)
-                | ((bytes[2] as u32) << 16)
-                | ((bytes[3] as u32) << 24))
-                & 0x801F_0000,
+            flags: DecimalFlags::from_u32(
+                ((bytes[0] as u32)
+                    | ((bytes[1] as u32) << 8)
+                    | ((bytes[2] as u32) << 16)
+                    | ((bytes[3] as u32) << 24))
+                    & 0x801F_0000,
+            ),
             lo: (bytes[4] as u32) | ((bytes[5] as u32) << 8) | ((bytes[6] as u32) << 16) | ((bytes[7] as u32) << 24),
             mid: (bytes[8] as u32) | ((bytes[9] as u32) << 8) | ((bytes[10] as u32) << 16) | ((bytes[11] as u32) << 24),
             hi: (bytes[12] as u32)
@@ -1128,7 +1283,7 @@ impl Decimal {
             raw.lo = bits[0];
             raw.mid = bits[1];
             raw.hi = bits[2];
-            raw.flags = flags(raw.is_sign_negative(), Self::MAX_SCALE);
+            raw.flags = DecimalFlags::from_parts(raw.is_sign_negative(), Self::MAX_SCALE);
         }
         raw
     }
@@ -1161,7 +1316,7 @@ impl Decimal {
     #[inline(always)]
     #[must_use]
     pub const fn is_sign_negative(&self) -> bool {
-        self.flags & SIGN_MASK > 0
+        self.flags.is_sign_negative()
     }
 
     /// Returns `true` if the sign bit of the decimal is positive.
@@ -1176,7 +1331,7 @@ impl Decimal {
     #[inline(always)]
     #[must_use]
     pub const fn is_sign_positive(&self) -> bool {
-        self.flags & SIGN_MASK == 0
+        self.flags.is_sign_positive()
     }
 
     /// Returns the minimum possible number that `Decimal` can represent.
@@ -1223,7 +1378,7 @@ impl Decimal {
                 lo: q as u32,
                 mid: (q >> 32) as u32,
                 hi: 0,
-                flags: flags(self.is_sign_negative(), 0),
+                flags: DecimalFlags::from_parts(self.is_sign_negative(), 0),
             };
         }
         let mut working = [self.lo, self.mid, self.hi];
@@ -1233,7 +1388,7 @@ impl Decimal {
             lo: working[0],
             mid: working[1],
             hi: working[2],
-            flags: flags(self.is_sign_negative(), working_scale),
+            flags: DecimalFlags::from_parts(self.is_sign_negative(), working_scale),
         }
     }
 
@@ -1262,7 +1417,7 @@ impl Decimal {
             lo: working[0],
             mid: working[1],
             hi: working[2],
-            flags: flags(self.is_sign_negative(), working_scale),
+            flags: DecimalFlags::from_parts(self.is_sign_negative(), working_scale),
         }
     }
 
@@ -1298,7 +1453,7 @@ impl Decimal {
     #[must_use]
     pub const fn abs(&self) -> Decimal {
         Decimal {
-            flags: self.flags & UNSIGN_MASK,
+            flags: self.flags.with_sign(false),
             ..*self
         }
     }
@@ -1330,7 +1485,7 @@ impl Decimal {
             lo: working[0],
             mid: working[1],
             hi: working[2],
-            flags: flags(self.is_sign_negative(), working_scale),
+            flags: DecimalFlags::from_parts(self.is_sign_negative(), working_scale),
         };
         if self.is_sign_negative() && had_fraction {
             floored - ONE
@@ -1368,7 +1523,7 @@ impl Decimal {
             lo: working[0],
             mid: working[1],
             hi: working[2],
-            flags: flags(self.is_sign_negative(), working_scale),
+            flags: DecimalFlags::from_parts(self.is_sign_negative(), working_scale),
         };
         if self.is_sign_positive() && had_fraction {
             truncated + ONE
@@ -1448,7 +1603,7 @@ impl Decimal {
     /// ```
     pub fn normalize_assign(&mut self) {
         if self.is_zero() {
-            self.flags = 0;
+            self.flags = DecimalFlags::ZERO;
             return;
         }
 
@@ -1475,7 +1630,7 @@ impl Decimal {
         self.lo = result[0];
         self.mid = result[1];
         self.hi = result[2];
-        self.flags = flags(self.is_sign_negative(), scale);
+        self.flags = DecimalFlags::from_parts(self.is_sign_negative(), scale);
     }
 
     /// Returns a new `Decimal` number with no fractional portion (i.e. an integer).
@@ -1530,7 +1685,7 @@ impl Decimal {
                 lo: 0,
                 mid: 0,
                 hi: 0,
-                flags: flags(self.is_sign_negative(), dp),
+                flags: DecimalFlags::from_parts(self.is_sign_negative(), dp),
             };
         }
 
@@ -1754,7 +1909,7 @@ impl Decimal {
                     lo: array[0],
                     mid: array[1],
                     hi: array[2],
-                    flags: flags(self.is_sign_negative(), value_scale),
+                    flags: DecimalFlags::from_parts(self.is_sign_negative(), value_scale),
                 })
             }
             Ordering::Less => {
@@ -1855,12 +2010,17 @@ impl Decimal {
 
     #[inline(always)]
     pub(crate) const fn flags(&self) -> u32 {
-        self.flags
+        self.flags.to_u32()
     }
 
     #[inline(always)]
     pub(crate) const fn mantissa_array3(&self) -> [u32; 3] {
         [self.lo, self.mid, self.hi]
+    }
+
+    #[inline(always)]
+    pub(crate) const fn mantissa_u128(&self) -> u128 {
+        (self.lo as u128) | ((self.mid as u128) << 32) | ((self.hi as u128) << 64)
     }
 
     #[inline(always)]
@@ -2088,7 +2248,7 @@ impl Decimal {
             ZERO
         } else {
             Decimal {
-                flags: self.flags & SIGN_MASK,
+                flags: DecimalFlags::from_parts(self.is_sign_negative(), 0),
                 lo: 1,
                 mid: 0,
                 hi: 0,
@@ -2152,13 +2312,13 @@ fn from_str_err(value: &str, e: Error) -> Result<Decimal, Error> {
 impl Decimal {
     #[inline]
     pub fn from_i32(n: i32) -> Option<Decimal> {
-        let flags: u32;
+        let flags;
         let value_copy: i64;
         if n >= 0 {
-            flags = 0;
+            flags = DecimalFlags::ZERO;
             value_copy = n as i64;
         } else {
-            flags = SIGN_MASK;
+            flags = DecimalFlags::NEG_ZERO;
             value_copy = -(n as i64);
         }
         Some(Decimal {
@@ -2171,13 +2331,13 @@ impl Decimal {
 
     #[inline]
     pub fn from_i64(n: i64) -> Option<Decimal> {
-        let flags: u32;
+        let flags;
         let value_copy: i128;
         if n >= 0 {
-            flags = 0;
+            flags = DecimalFlags::ZERO;
             value_copy = n as i128;
         } else {
-            flags = SIGN_MASK;
+            flags = DecimalFlags::NEG_ZERO;
             value_copy = -(n as i128);
         }
         Some(Decimal {
@@ -2194,10 +2354,10 @@ impl Decimal {
         let unsigned;
         if n >= 0 {
             unsigned = n as u128;
-            flags = 0;
+            flags = DecimalFlags::ZERO;
         } else {
             unsigned = n.unsigned_abs();
-            flags = SIGN_MASK;
+            flags = DecimalFlags::NEG_ZERO;
         };
         // Check if we overflow
         if unsigned >> 96 != 0 {
@@ -2214,7 +2374,7 @@ impl Decimal {
     #[inline]
     pub fn from_u32(n: u32) -> Option<Decimal> {
         Some(Decimal {
-            flags: 0,
+            flags: DecimalFlags::ZERO,
             lo: n,
             mid: 0,
             hi: 0,
@@ -2224,7 +2384,7 @@ impl Decimal {
     #[inline]
     pub fn from_u64(n: u64) -> Option<Decimal> {
         Some(Decimal {
-            flags: 0,
+            flags: DecimalFlags::ZERO,
             lo: n as u32,
             mid: (n >> 32) as u32,
             hi: 0,
@@ -2238,7 +2398,7 @@ impl Decimal {
             return None;
         }
         Some(Decimal {
-            flags: 0,
+            flags: DecimalFlags::ZERO,
             lo: n as u32,
             mid: (n >> 32) as u32,
             hi: (n >> 64) as u32,
@@ -2537,7 +2697,7 @@ fn base2_to_decimal(
         lo: bits[0],
         mid: bits[1],
         hi: bits[2],
-        flags: flags(!positive, -exponent10 as u32),
+        flags: DecimalFlags::from_parts(!positive, -exponent10 as u32),
     })
 }
 
@@ -2770,7 +2930,7 @@ impl Neg for &Decimal {
 
     fn neg(self) -> Decimal {
         Decimal {
-            flags: flags(!self.is_sign_negative(), self.scale()),
+            flags: DecimalFlags::from_parts(!self.is_sign_negative(), self.scale()),
             hi: self.hi,
             lo: self.lo,
             mid: self.mid,
@@ -2937,7 +3097,7 @@ impl Hash for Decimal {
         n.lo.hash(state);
         n.mid.hash(state);
         n.hi.hash(state);
-        n.flags.hash(state);
+        n.flags.to_u32().hash(state);
     }
 }
 
@@ -3005,5 +3165,15 @@ mod tests {
     fn from_scientific_0e0() {
         let dec = Decimal::from_scientific("0e0").unwrap();
         assert_eq!(dec, Decimal::ZERO);
+    }
+
+    #[cfg(not(any(feature = "bytemuck", feature = "borsh")))]
+    #[test]
+    fn option_decimal_uses_niche() {
+        use core::mem::{align_of, size_of};
+        assert_eq!(size_of::<Decimal>(), 16);
+        assert_eq!(align_of::<Decimal>(), 4);
+        assert_eq!(size_of::<Option<Decimal>>(), 16);
+        assert_eq!(size_of::<Option<Option<Decimal>>>(), 16);
     }
 }

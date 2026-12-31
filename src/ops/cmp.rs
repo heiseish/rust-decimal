@@ -1,4 +1,4 @@
-use crate::constants::{MAX_I32_SCALE, POWERS_10};
+use crate::constants::{BIG_POWERS_10, MAX_I32_SCALE, MAX_SCALE_U32, POWERS_10, POWERS_10_U128};
 use crate::decimal::Decimal;
 use crate::ops::common::Dec64;
 use core::cmp::Ordering;
@@ -32,14 +32,69 @@ pub(crate) fn cmp_impl(d1: &Decimal, d2: &Decimal) -> Ordering {
         return if d1_neg { Ordering::Less } else { Ordering::Greater };
     }
 
-    let d1 = Dec64::new(d1);
-    let d2 = Dec64::new(d2);
     // Negative: ordering flips — −0.5 < −0.01
     if d1_neg {
-        cmp_internal(&d2, &d1)
+        cmp_magnitude(d2, d1)
     } else {
-        cmp_internal(&d1, &d2)
+        cmp_magnitude(d1, d2)
     }
+}
+
+// Compares the mantissas of two non-zero decimals and ignores the sign.
+#[inline(always)]
+fn cmp_magnitude(d1: &Decimal, d2: &Decimal) -> Ordering {
+    let s1 = d1.scale();
+    let s2 = d2.scale();
+    if s1 == s2 {
+        let hi_order = d1.hi().cmp(&d2.hi());
+        if hi_order != Ordering::Equal {
+            return hi_order;
+        }
+        let lo1 = (d1.lo() as u64) | ((d1.mid() as u64) << 32);
+        let lo2 = (d2.lo() as u64) | ((d2.mid() as u64) << 32);
+        return lo1.cmp(&lo2);
+    }
+    let m1 = d1.mantissa_u128();
+    let m2 = d2.mantissa_u128();
+    // Both mantissas fit in 64 bits: one u64 multiply, also on 32-bit targets. If it
+    // overflows, the product is more than 2^64 and so more than the other mantissa.
+    if (m1 | m2) >> 64 == 0 && s1.abs_diff(s2) <= 19 {
+        let (a, b) = (m1 as u64, m2 as u64);
+        return if s1 < s2 {
+            a.checked_mul(BIG_POWERS_10[(s2 - s1) as usize - 1])
+                .map_or(Ordering::Greater, |v| v.cmp(&b))
+        } else {
+            b.checked_mul(BIG_POWERS_10[(s1 - s2) as usize - 1])
+                .map_or(Ordering::Less, |v| a.cmp(&v))
+        };
+    }
+    if s1 < s2 {
+        let diff = s2 - s1;
+        if diff >= 10 && exceeds_96_bits(m1, diff) {
+            return Ordering::Greater;
+        }
+        match m1.checked_mul(POWERS_10_U128[diff as usize]) {
+            Some(v) => v.cmp(&m2),
+            None => Ordering::Greater,
+        }
+    } else {
+        let diff = s1 - s2;
+        if diff >= 10 && exceeds_96_bits(m2, diff) {
+            return Ordering::Less;
+        }
+        match m2.checked_mul(POWERS_10_U128[diff as usize]) {
+            Some(v) => m1.cmp(&v),
+            None => Ordering::Less,
+        }
+    }
+}
+
+// Whether a non-zero `mantissa * 10^scale_diff` is surely 2^96 or more, so it is
+// larger than any other mantissa: 10^29, 2^64 * 10^10 and 2^32 * 10^20 are all
+// more than 2^96. The caller checks `scale_diff >= 10` first.
+#[inline(always)]
+const fn exceeds_96_bits(mantissa: u128, scale_diff: u32) -> bool {
+    scale_diff > MAX_SCALE_U32 || mantissa >> 64 != 0 || (scale_diff >= 20 && mantissa >> 32 != 0)
 }
 
 pub(in crate::ops) fn cmp_internal(d1: &Dec64, d2: &Dec64) -> Ordering {

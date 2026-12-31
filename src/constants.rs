@@ -2,6 +2,7 @@
 // positive Decimal value, and a value of one in this bit indicates a
 // negative Decimal value.
 pub const SIGN_MASK: u32 = 0x8000_0000;
+#[cfg(any(feature = "bytemuck", feature = "borsh"))]
 pub const UNSIGN_MASK: u32 = 0x4FFF_FFFF;
 
 // Scale mask for the flags field. This byte in the flags field contains
@@ -56,6 +57,18 @@ pub const BIG_POWERS_10: [u64; 19] = [
     1000000000000000000,
     10000000000000000000,
 ];
+
+#[cfg(not(feature = "legacy-ops"))]
+/// `10^n` for `n` in `0..=MAX_SCALE`, the range of scale differences.
+pub const POWERS_10_U128: [u128; MAX_SCALE as usize + 1] = {
+    let mut table = [1u128; MAX_SCALE as usize + 1];
+    let mut i = 1;
+    while i < table.len() {
+        table[i] = table[i - 1] * 10;
+        i += 1;
+    }
+    table
+};
 
 #[cfg(not(feature = "legacy-ops"))]
 // The maximum power of 10 that a 32 bit integer can store
