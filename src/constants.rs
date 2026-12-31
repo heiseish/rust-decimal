@@ -2,6 +2,7 @@
 // positive Decimal value, and a value of one in this bit indicates a
 // negative Decimal value.
 pub const SIGN_MASK: u32 = 0x8000_0000;
+#[cfg(any(feature = "bytemuck", feature = "borsh"))]
 pub const UNSIGN_MASK: u32 = 0x4FFF_FFFF;
 
 // Scale mask for the flags field. This byte in the flags field contains
